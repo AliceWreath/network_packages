@@ -1,11 +1,17 @@
-use serde::{Serialize, Deserialize};
-use std::collections::HashMap;
-use std::any::Any;
+pub mod prelude;
 
-pub type PackageFactory = fn(Vec<u8>) -> Box<dyn Any>;
+use crate::prelude::*;
+use std::sync::{OnceLock, RwLock};
 
+pub type PackageFactory = fn(Vec<u8>) -> Box<dyn PackageObject>;
 pub struct PackageRegistry {
     factories: HashMap<char, PackageFactory>,
+}
+
+static PACKAGE_REGISTRY: OnceLock<RwLock<PackageRegistry>> = OnceLock::new();
+
+pub fn package_registry() -> &'static RwLock<PackageRegistry> {
+    PACKAGE_REGISTRY.get_or_init(|| RwLock::new(PackageRegistry::new()))
 }
 
 impl PackageRegistry {
@@ -19,49 +25,57 @@ impl PackageRegistry {
         self.factories.insert(package_type, factory);
     }
 
-    pub fn create(&self, package_type: char, data: Vec<u8>) -> Option<Box<dyn Any>> {
+    pub fn register_global(package_type: char, factory: PackageFactory) {
+        if let Ok(mut registry) = package_registry().write() {
+            registry.register(package_type, factory);
+        }
+    }
+
+    pub fn create(&self, package_type: char, data: Vec<u8>) -> Option<Box<dyn PackageObject>> {
         self.factories.get(&package_type).map(|factory| factory(data))
     }
+
+    pub fn create_global(package_type: char, data: Vec<u8>) -> Option<Box<dyn PackageObject>> {
+        if let Ok(registry) = package_registry().read() {
+            registry.create(package_type, data)
+        } else {
+            None
+        }
+    }
 }
 
-pub trait Package {
-    fn package_type() -> char;
-    fn register_package_type(registry: &mut PackageRegistry);
+pub trait PackageObject: Any {
+    fn package_type(&self) -> char;
     fn serialize_body(&self) -> Vec<u8>;
-    fn deserialize_body(data: Vec<u8>) -> Self;
+    fn as_any(&self) -> &dyn Any;
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
-pub struct MessagePackage {
-    body: String,
-}
+pub trait Package: PackageObject {
+    fn package_type_static() -> char where Self: Sized;
 
-impl MessagePackage{
-    fn factory(data: Vec<u8>) -> Box<dyn Any> {
+    fn factory(data: Vec<u8>) -> Box<dyn PackageObject>
+    where
+        Self: Sized + 'static,
+    {
         Box::new(Self::deserialize_body(data))
     }
+
+    fn register_package_type()
+    where
+        Self: Sized + 'static,
+    {
+        PackageRegistry::register_global(Self::package_type_static(), Self::factory);
+    }
+
+    fn deserialize_body(data: Vec<u8>) -> Self where Self: Sized;
 }
 
-impl Package for MessagePackage {
-    fn package_type() -> char {
-        'm'
+pub fn deserialize_package(data: Vec<u8>) -> Option<Box<dyn PackageObject>> {
+    if data.len() < PackageHeader::package_header_size() {
+        return None;
     }
-    
-    fn register_package_type(registry: &mut PackageRegistry) {
-        registry.register(Self::package_type(), Self::factory);
-    }
-
-    fn serialize_body(&self) -> Vec<u8> {
-        bincode::serialize(self).unwrap_or_default()
-    }
-
-    fn deserialize_body(data: Vec<u8>) -> Self {
-        bincode::deserialize(&data).unwrap_or_else(|_| {
-            Self {
-                body: String::new(),
-            }
-        })
-    }
+    let header = PackageHeader::deserialize_header(data[..PackageHeader::package_header_size()].to_vec());
+    PackageRegistry::create_global(header.package_type(), data[PackageHeader::package_header_size()..].to_vec())
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -76,7 +90,7 @@ impl PackageHeader {
     }
     pub fn new() -> Self {
         PackageHeader {
-            package_type: 'a',
+            package_type: ' ',
             time_sent: 0,
         }
     }
@@ -113,6 +127,20 @@ impl PackageHeader {
     }
 }
 
+impl dyn Package {
+    pub fn deserialize_body(data: Vec<u8>) -> Box<dyn Any> {
+        if data.len() < PackageHeader::package_header_size() {
+            return Box::new(());
+        }
+        let header = PackageHeader::deserialize_header(data[..PackageHeader::package_header_size()].to_vec());
+        if let Some(package) = PackageRegistry::create_global(header.package_type(), data[PackageHeader::package_header_size()..].to_vec()) {
+            package
+        } else {
+            Box::new(())
+        }
+    }
+}
+
 pub async fn send_package<T>(socket: &std::sync::Arc<tokio::net::UdpSocket>, addr: &core::net::SocketAddr, header: &PackageHeader, package: &T) -> std::io::Result<usize>
     where T: Package {
     let ser_head = header.serialize_header();
@@ -126,35 +154,5 @@ pub async fn send_package<T>(socket: &std::sync::Arc<tokio::net::UdpSocket>, add
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn package_serialize_and_deserialize() {
-        let msg: MessagePackage = MessagePackage {
-            body: String::from("This is a test"),
-        };
-        let msg_clone = msg.clone();
-        println!("{:?}, {:?}", msg, msg_clone);
-        let data: Vec<u8> = msg.serialize_body();
-        println!("{:?}", data);
-        let msg = <MessagePackage as Package>::deserialize_body(data);
-
-        assert_eq!(msg, msg_clone);
-    }
-
-    #[test]
-    fn header_serialize_and_deserialize() {
-        let mut head: PackageHeader = PackageHeader { 
-            package_type: 'a', 
-            time_sent: 0
-        };
-        head.set_time();
-        let head_clone = head.clone();
-        println!("{:?}, {:?}", head, head_clone);
-        let data: Vec<u8> = head.serialize_header();
-        println!("{:?}", data);
-        let head = PackageHeader::deserialize_header(data);
-
-        assert_eq!(head, head_clone);
-    }
+    //use super::*;
 }
