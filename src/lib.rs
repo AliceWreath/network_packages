@@ -1,158 +1,165 @@
 pub mod prelude;
 
+use std::ffi::c_uchar;
+
 use crate::prelude::*;
-use std::sync::{OnceLock, RwLock};
 
-pub type PackageFactory = fn(Vec<u8>) -> Box<dyn PackageObject>;
-pub struct PackageRegistry {
-    factories: HashMap<char, PackageFactory>,
-}
+pub const TEXT_PACKAGE_ID: char = 'M';
 
-static PACKAGE_REGISTRY: OnceLock<RwLock<PackageRegistry>> = OnceLock::new();
-
-pub fn package_registry() -> &'static RwLock<PackageRegistry> {
-    PACKAGE_REGISTRY.get_or_init(|| RwLock::new(PackageRegistry::new()))
-}
-
-impl PackageRegistry {
-    pub fn new() -> Self {
-        Self {
-            factories: HashMap::new(),
-        }
-    }
-
-    pub fn register(&mut self, package_type: char, factory: PackageFactory) {
-        self.factories.insert(package_type, factory);
-    }
-
-    pub fn register_global(package_type: char, factory: PackageFactory) {
-        if let Ok(mut registry) = package_registry().write() {
-            registry.register(package_type, factory);
-        }
-    }
-
-    pub fn create(&self, package_type: char, data: Vec<u8>) -> Option<Box<dyn PackageObject>> {
-        self.factories.get(&package_type).map(|factory| factory(data))
-    }
-
-    pub fn create_global(package_type: char, data: Vec<u8>) -> Option<Box<dyn PackageObject>> {
-        if let Ok(registry) = package_registry().read() {
-            registry.create(package_type, data)
-        } else {
-            None
-        }
-    }
-}
-
-pub trait PackageObject: Any {
-    fn package_type(&self) -> char;
-    fn serialize_body(&self) -> Vec<u8>;
-    fn as_any(&self) -> &dyn Any;
-}
-
-pub trait Package: PackageObject {
-    fn package_type_static() -> char where Self: Sized;
-
-    fn factory(data: Vec<u8>) -> Box<dyn PackageObject>
-    where
-        Self: Sized + 'static,
-    {
-        Box::new(Self::deserialize_body(data))
-    }
-
-    fn register_package_type()
-    where
-        Self: Sized + 'static,
-    {
-        PackageRegistry::register_global(Self::package_type_static(), Self::factory);
-    }
-
-    fn deserialize_body(data: Vec<u8>) -> Self where Self: Sized;
-}
-
-pub fn deserialize_package(data: Vec<u8>) -> Option<Box<dyn PackageObject>> {
-    if data.len() < PackageHeader::package_header_size() {
-        return None;
-    }
-    let header = PackageHeader::deserialize_header(data[..PackageHeader::package_header_size()].to_vec());
-    PackageRegistry::create_global(header.package_type(), data[PackageHeader::package_header_size()..].to_vec())
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct PackageHeader {
-    package_type: char,
-    time_sent: u128,
+    pub package_type: char,
+    pub time_stamp: u128,
+    pub header_size: usize,
 }
 
 impl PackageHeader {
-    pub fn package_header_size() -> usize {
+    pub fn new() -> Self {
+        Self {
+            package_type: ' ',
+            time_stamp: 0u128,
+            header_size: std::mem::size_of::<PackageHeader>(),
+        }
+    }
+    pub fn header_size() -> usize {
         std::mem::size_of::<PackageHeader>()
     }
-    pub fn new() -> Self {
-        PackageHeader {
-            package_type: ' ',
-            time_sent: 0,
-        }
-    }
-    pub fn serialize_header(&self) -> Vec<u8> {
-        if let Ok(buffer) = bincode::serialize(self) {
-            buffer
-        }
-        else {
-            vec![]
-        }
-    }
-    pub fn deserialize_header(data: Vec<u8>) -> Self {
-        if let Ok(header) = bincode::deserialize(&data) {
-            header
-        }
-        else {
-            Self::new()
-        }
+    pub fn set_package_type(&mut self, value: char) {
+        self.package_type = value;
     }
     pub fn package_type(&self) -> char {
         self.package_type
     }
-    pub fn set_package_type(&mut self, package_type: char) {
-        self.package_type = package_type;
-    }
-    pub fn time_sent(&self) -> u128 {
-        self.time_sent
-    }
-    pub fn set_time(&mut self) {
-        self.time_sent = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("System time occurs before the start of the UNIX Epoch time.")
-            .as_millis();
-    }
-}
-
-impl dyn Package {
-    pub fn deserialize_body(data: Vec<u8>) -> Box<dyn Any> {
-        if data.len() < PackageHeader::package_header_size() {
-            return Box::new(());
-        }
-        let header = PackageHeader::deserialize_header(data[..PackageHeader::package_header_size()].to_vec());
-        if let Some(package) = PackageRegistry::create_global(header.package_type(), data[PackageHeader::package_header_size()..].to_vec()) {
-            package
+    pub fn deserialize_header(buffer: &Vec<u8>) -> Self {
+        if let Ok(result) = bincode::deserialize(buffer) {
+            result
         } else {
-            Box::new(())
+            PackageHeader::new()
         }
     }
 }
 
-pub async fn send_package<T>(socket: &std::sync::Arc<tokio::net::UdpSocket>, addr: &core::net::SocketAddr, header: &PackageHeader, package: &T) -> std::io::Result<usize>
-    where T: Package {
-    let ser_head = header.serialize_header();
-    let ser_body = package.serialize_body();
-    println!("{}", ser_head.len() + ser_body.len());
-    let ser_package = [ser_head, ser_body].concat();
-    println!("{:?}", ser_package);
+pub trait Package {
+    type Body;
 
-   socket.send_to(&ser_package, addr).await
+    fn new() -> Self;
+    fn deserialize_header(&self, buffer: &Vec<u8>) -> PackageHeader;
+    fn deserialize_body(&mut self, buffer: &Vec<u8>);
+    fn deserialize_package(&mut self, buffer: &Vec<u8>);
+    fn serialize_header(&self) -> Vec<u8>;
+    fn serialize_body(&self) -> Vec<u8>;
+    fn serialize_package(&self) -> Vec<u8>;
+    fn package_type() -> char;
+    fn package_header(&self) -> &PackageHeader;
+    fn package_body(&self) -> &Self::Body;
+    fn update_timestamp(&mut self);
 }
 
-#[cfg(test)]
-mod tests {
-    //use super::*;
+#[derive(Serialize, Deserialize, Debug)]
+pub struct TextPackage {
+    header: PackageHeader,
+    text: String,
+}
+
+impl TextPackage {
+    pub fn package_text(&self) -> &str {
+        &self.text
+    }
+    pub fn set_text(&mut self, message: &str) {
+        self.text = message.to_string();
+    }
+}
+
+impl Package for TextPackage {
+    type Body = String;
+
+    fn new() -> Self {
+        let mut preparing_package = TextPackage {
+            header: PackageHeader::new(),
+            text: String::from("This is default text for testing."),
+        };
+        preparing_package.header.set_package_type(TextPackage::package_type());
+        preparing_package
+    }
+    fn package_type() -> char {
+        TEXT_PACKAGE_ID
+    }
+    fn deserialize_header(&self, buffer: &Vec<u8>) -> PackageHeader {
+        if let Ok(header) = bincode::deserialize(buffer) {
+            header
+        } else {
+            PackageHeader::new()
+        }
+    }
+    fn deserialize_body(&mut self, buffer: &Vec<u8>) {
+        if let Ok(body) = bincode::deserialize(buffer) {
+            self.text = body;
+        } else {
+            self.text = String::from("");
+        }
+    }
+    fn deserialize_package(&mut self, buffer: &Vec<u8>) {
+        if let Ok(result) = bincode::deserialize::<TextPackage>(buffer.as_slice()) {
+            *self = result;
+        } else {
+            *self = Self::new();
+        }
+    }
+    fn serialize_body(&self) -> Vec<u8> {
+        if let Ok(serialized_body) = bincode::serialize(&self.text) {
+            serialized_body
+        } else {
+            vec![0u8]
+        }
+    }
+    fn serialize_header(&self) -> Vec<u8> {
+        if let Ok(serialized_header) = bincode::serialize(&self.header) {
+            serialized_header
+        } else {
+            vec![0u8]
+        }
+    }
+    fn serialize_package(&self) -> Vec<u8> {
+        let mut result = self.serialize_header();
+        result.append(&mut self.serialize_body());
+        result
+    }
+    fn package_header(&self) -> &PackageHeader {
+        &self.header
+    }
+    fn update_timestamp(&mut self) {
+        self.header.time_stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    }
+    fn package_body(&self) -> &Self::Body {
+        &self.text
+    }
+}
+
+#[repr(C)]
+pub struct PackedPackage {
+    array: *mut c_uchar,
+    len: libc::size_t,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn serialize_message(msg: *const std::ffi::c_char) -> PackedPackage {
+    let mut package = TextPackage::new();
+    package.set_text(unsafe { std::ffi::CStr::from_ptr(msg) }.to_str().unwrap_or_default());
+    package.update_timestamp();
+    let buffer: Vec<u8> = package.serialize_package();
+    let len = buffer.len();
+    let boxed_buffer: Box<[c_uchar]> = buffer.into_boxed_slice();
+    PackedPackage { 
+        array: Box::into_raw(boxed_buffer) as _,
+        len,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_free(array: PackedPackage) {
+    if !array.array.is_null(){
+        unsafe {
+            drop(Box::from_raw(std::slice::from_raw_parts_mut(array.array, array.len)));
+        }
+    }
 }
